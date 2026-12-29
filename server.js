@@ -29,6 +29,7 @@ const http = require('http');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const zlib = require('zlib');
 
 const PORT = +process.env.PORT || 8080;
 const MAX = +process.env.MAX || 30;
@@ -830,7 +831,34 @@ function parse(c) {
 
 const clients = new Set();
 
+/* The game page is sent by this server too, so the Render link opens the game directly.
+   The page gets this server's own address filled in, so nobody has to type it.
+   Only these two pages are ever sent: never the account files. */
+const FILL = '<script>try{window.AC_HOME=location.origin.replace(/^http/,"ws");localStorage.setItem("ac_server",JSON.stringify(AC_HOME))}catch(e){}</script>' +
+  '<style>#lsv,#sv{display:none!important}</style>';
+const PAGES = {};
+function loadPage(url, file, extra) {
+  try {
+    const html = fs.readFileSync(path.join(__dirname, file), 'utf8'), at = html.search(/<head[^>]*>/i);
+    const cut = at < 0 ? (/^\s*<!doctype[^>]*>/i.exec(html) || [''])[0].length : at + /<head[^>]*>/i.exec(html)[0].length;
+    const body = Buffer.from(html.slice(0, cut) + extra + html.slice(cut));
+    PAGES[url] = { body, zip: zlib.gzipSync(body), tag: '"' + crypto.createHash('sha1').update(body).digest('hex').slice(0, 20) + '"' };
+  } catch (e) { console.log(file + ' is not next to server.js, so it is not shown'); }
+}
+loadPage('/', 'index.html', FILL);
+loadPage('/history.html', 'History.html', '<script>try{localStorage.setItem("acUrl",location.origin.replace(/^http/,"ws"))}catch(e){}</script>');
+
 const server = http.createServer((q, r) => {
+  const url = (q.url || '/').split('?')[0].toLowerCase(), page = PAGES[url === '/index.html' ? '/' : url];
+  if (page && (q.method === 'GET' || q.method === 'HEAD')) {
+    const head = { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache', ETag: page.tag, Vary: 'Accept-Encoding' };
+    if (q.headers['if-none-match'] === page.tag) { r.writeHead(304, head); return r.end(); }
+    const zip = /\bgzip\b/.test(q.headers['accept-encoding'] || ''), out = zip ? page.zip : page.body;
+    if (zip) head['Content-Encoding'] = 'gzip';
+    head['Content-Length'] = out.length;
+    r.writeHead(200, head);
+    return r.end(q.method === 'HEAD' ? undefined : out);
+  }
   r.writeHead(200, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
   r.end('Anime Clash server running. Online: ' + players.size + '/' + MAX + '\n' +
     (USE_UP ? 'Storage: Upstash Redis (permanent) - ' + (ACC_READY ? Object.keys(accounts).length + ' accounts, ' + Object.keys(lb).length + ' ranked players' : 'still connecting...')
